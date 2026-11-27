@@ -202,6 +202,19 @@ class OfflinePackageResponse(BaseModel):
     data: OfflinePackageData
 
 
+class OfflineDeviceReplaceRequest(BaseModel):
+    actor: str = Field(min_length=2, max_length=128)
+    device_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class OfflineDeviceResponse(BaseModel):
+    subject_id: str
+    device_id: str
+    status: str
+    revoked_package_count: int
+
+
 class OfflineVerificationResponse(BaseModel):
     verification_id: str
     match: bool

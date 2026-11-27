@@ -14,11 +14,17 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException
 from PIL import Image
+from sqlalchemy import inspect, text
 
 from app.config import Settings
 from app.main import create_app
 from app.models import BiometricProfile, BiometricTemplate, OfflineBiometricPackage
-from app.offline_services import issue_offline_package, verify_offline_attendance
+from app.offline_services import (
+    issue_offline_package,
+    replace_offline_device,
+    revoke_offline_device,
+    verify_offline_attendance,
+)
 from app.services import delete_templates_for_reenrollment
 
 SUBJECT = "nip-199412022025041005"
@@ -45,8 +51,7 @@ def signing_key_b64() -> str:
     return base64.b64encode(pem).decode("ascii")
 
 
-@pytest.fixture()
-def configured_app(tmp_path):
+def build_app(tmp_path, *, ttl_days: int = 15):
     settings = Settings(
         _env_file=None,
         app_env="test",
@@ -55,13 +60,18 @@ def configured_app(tmp_path):
         upload_token_secret="upload-test-key",
         biometric_encryption_key=Fernet.generate_key().decode("ascii"),
         offline_signing_private_key_b64=signing_key_b64(),
-        offline_package_ttl_seconds=604_800,
+        offline_template_ttl_days=ttl_days,
         face_engine="development",
         verification_threshold=0.55,
     )
     app = create_app(settings)
     app.state.container.database.create_all()
     return app
+
+
+@pytest.fixture()
+def configured_app(tmp_path):
+    return build_app(tmp_path)
 
 
 def seed_active_template(app, db) -> tuple[BiometricProfile, BiometricTemplate, bytes]:
@@ -128,7 +138,9 @@ def test_offline_package_can_be_verified_and_decrypted_by_device(configured_app)
         assert payload["templateVersion"] == 1
         assert datetime.fromisoformat(payload["expiresAt"]) - datetime.fromisoformat(
             payload["issuedAt"]
-        ) == timedelta(days=7)
+        ) == timedelta(days=15)
+        assert datetime.fromisoformat(payload["issuedAt"]).utcoffset() == timedelta(0)
+        assert datetime.fromisoformat(payload["expiresAt"]).utcoffset() == timedelta(0)
 
         signing_public_der = base64.b64decode(
             configured_app.state.container.offline_signer.public_key_x509_der_b64
@@ -168,6 +180,52 @@ def test_offline_package_can_be_verified_and_decrypted_by_device(configured_app)
         assert not hasattr(metadata, "aes_key")
 
 
+@pytest.mark.parametrize(("configured_days", "expected_days"), [(30, 15), (3, 3)])
+def test_offline_package_ttl_is_capped_but_shorter_values_are_honored(
+    tmp_path, configured_days, expected_days
+):
+    app = build_app(tmp_path, ttl_days=configured_days)
+    with app.state.container.database.session_factory() as db:
+        seed_active_template(app, db)
+        _response, payload, _payload_bytes, _device_key = issue_package(app, db)
+        issued_at = datetime.fromisoformat(payload["issuedAt"])
+        expires_at = datetime.fromisoformat(payload["expiresAt"])
+        assert expires_at - issued_at == timedelta(days=expected_days)
+        assert issued_at.utcoffset() == timedelta(0)
+        assert expires_at.utcoffset() == timedelta(0)
+
+
+def test_offline_package_rejects_different_device_or_public_key(configured_app):
+    with configured_app.state.container.database.session_factory() as db:
+        seed_active_template(configured_app, db)
+        issue_package(configured_app, db)
+
+        other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        other_der = other_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        with pytest.raises(HTTPException) as different_device:
+            issue_offline_package(
+                db,
+                configured_app.state.container,
+                subject_id=SUBJECT,
+                device_id="different-device",
+                device_public_key_header=base64.b64encode(other_der).decode("ascii"),
+            )
+        assert different_device.value.status_code == 409
+
+        with pytest.raises(HTTPException) as changed_key:
+            issue_offline_package(
+                db,
+                configured_app.state.container,
+                subject_id=SUBJECT,
+                device_id="android-test-device",
+                device_public_key_header=base64.b64encode(other_der).decode("ascii"),
+            )
+        assert changed_key.value.status_code == 409
+
+
 def test_offline_package_rejects_invalid_key_inactive_profile_and_model(configured_app):
     with configured_app.state.container.database.session_factory() as db:
         profile, template, _image = seed_active_template(configured_app, db)
@@ -203,6 +261,22 @@ def test_offline_package_rejects_invalid_key_inactive_profile_and_model(configur
         assert inactive.value.status_code == 409
 
         profile.status = "active"
+        template.activated_at = None
+        db.commit()
+        with pytest.raises(HTTPException) as untrained:
+            issue_package(configured_app, db)
+        assert untrained.value.status_code == 409
+
+        template.activated_at = datetime.now(UTC)
+        template.status = "revoked"
+        template.revoked_at = datetime.now(UTC)
+        db.commit()
+        with pytest.raises(HTTPException) as revoked:
+            issue_package(configured_app, db)
+        assert revoked.value.status_code == 409
+
+        template.status = "active"
+        template.revoked_at = None
         template.model_id = "retired-model"
         db.commit()
         with pytest.raises(HTTPException) as mismatch:
@@ -329,6 +403,50 @@ def test_template_reset_increments_version_and_revokes_package(configured_app):
         assert updated.template_version == 2
         assert profile.template_version == 2
         assert package.revoked_at is not None
+        assert package.revoked_reason == "face_reenrollment"
+
+
+def test_device_replacement_and_revocation_invalidate_old_packages(configured_app):
+    with configured_app.state.container.database.session_factory() as db:
+        seed_active_template(configured_app, db)
+        _response, first_payload, _payload_bytes, _device_key = issue_package(configured_app, db)
+
+        binding, revoked_count = replace_offline_device(
+            db,
+            subject_id=SUBJECT,
+            device_id="replacement-device",
+            actor="admin-bkd",
+            reason="pegawai mengganti perangkat",
+        )
+        first_package = db.get(OfflineBiometricPackage, first_payload["packageId"])
+        assert binding.status == "replacement_pending"
+        assert revoked_count == 1
+        assert first_package.revoked_reason == "device_replaced"
+
+        replacement_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        replacement_der = replacement_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        second_response = issue_offline_package(
+            db,
+            configured_app.state.container,
+            subject_id=SUBJECT,
+            device_id="replacement-device",
+            device_public_key_header=base64.b64encode(replacement_der).decode("ascii"),
+        )
+        second_payload = json.loads(base64.b64decode(second_response["data"]["payload"]))
+
+        revoked_binding, second_revoked_count = revoke_offline_device(
+            db,
+            subject_id=SUBJECT,
+            actor="admin-bkd",
+            reason="perangkat hilang",
+        )
+        second_package = db.get(OfflineBiometricPackage, second_payload["packageId"])
+        assert revoked_binding.status == "revoked"
+        assert second_revoked_count == 1
+        assert second_package.revoked_reason == "device_revoked"
 
 
 def test_offline_endpoints_expose_required_authentication_and_multipart_contract(configured_app):
@@ -346,3 +464,16 @@ def test_offline_endpoints_expose_required_authentication_and_multipart_contract
     assert "X-Service-Key" in verification_headers
     request_schema = verification_operation["requestBody"]["content"]["multipart/form-data"]
     assert request_schema["schema"]["$ref"].startswith("#/components/schemas/Body_offline_verification")
+
+
+def test_database_upgrade_adds_revocation_reason_and_device_binding(configured_app):
+    database = configured_app.state.container.database
+    with database.engine.begin() as connection:
+        connection.execute(text("DROP TABLE offline_device_bindings"))
+        connection.execute(text("ALTER TABLE offline_biometric_packages DROP COLUMN revoked_reason"))
+
+    database.create_all()
+    inspector = inspect(database.engine)
+    assert "offline_device_bindings" in inspector.get_table_names()
+    package_columns = {column["name"] for column in inspector.get_columns("offline_biometric_packages")}
+    assert "revoked_reason" in package_columns

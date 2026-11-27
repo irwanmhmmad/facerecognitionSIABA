@@ -381,9 +381,41 @@ X-Device-Public-Key: <base64-x509-der-rsa>
 ```
 
 Embedding database tetap terenkripsi. Saat penerbitan, embedding hanya didekripsi di memori, lalu
-dienkripsi ulang memakai AES-256-GCM dengan kunci sekali pakai yang dibungkus RSA-OAEP. Paket berlaku
-maksimal tujuh hari. Reset, pencabutan, dan penggantian template mencabut paket lama serta menaikkan
-`templateVersion`.
+dienkripsi ulang memakai AES-256-GCM dengan kunci sekali pakai yang dibungkus RSA-OAEP. `issuedAt`
+dan `expiresAt` selalu menggunakan UTC ISO-8601. Paket berlaku maksimal 15 hari. Reset, pencabutan,
+dan penggantian template mencabut paket lama serta menaikkan `templateVersion`.
+
+Atur masa berlaku melalui environment berikut. Nilai lebih pendek dihormati; nilai lebih dari 15
+secara otomatis dibatasi menjadi 15 hari:
+
+```dotenv
+OFFLINE_TEMPLATE_TTL_DAYS=15
+```
+
+Penerbitan pertama mengikat NIP ke `X-Device-Id` dan fingerprint public key perangkat. Permintaan
+dari device ID atau key berbeda ditolak. Pergantian perangkat harus diotorisasi AbsenWeb melalui
+endpoint internal berikut sebelum perangkat baru meminta paket:
+
+```http
+POST /internal/v1/profiles/{subject_id}/offline-device/replace
+X-Service-Key: <internal-key>
+Content-Type: application/json
+
+{"actor":"admin-bkd","device_id":"device-baru","reason":"Pergantian perangkat"}
+```
+
+Untuk mencabut perangkat tanpa pengganti:
+
+```http
+POST /internal/v1/profiles/{subject_id}/offline-device/revoke
+X-Service-Key: <internal-key>
+Content-Type: application/json
+
+{"actor":"admin-bkd","reason":"Perangkat hilang"}
+```
+
+Kedua operasi mencabut seluruh paket aktif dan menyimpan alasan pencabutannya. Setelah replacement,
+hanya device ID baru yang boleh menyelesaikan binding menggunakan public key-nya.
 
 Buat pasangan kunci signing terpisah dari kunci enkripsi database:
 

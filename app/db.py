@@ -65,6 +65,14 @@ class Database:
                     )
                 )
 
+        inspector = inspect(self.engine)
+        package_columns = {column["name"] for column in inspector.get_columns("offline_biometric_packages")}
+        if "revoked_reason" not in package_columns:
+            with self.engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE offline_biometric_packages ADD COLUMN revoked_reason VARCHAR(255)")
+                )
+
     def session(self) -> Generator[Session, None, None]:
         db = self.session_factory()
         try:

@@ -99,7 +99,13 @@ def _discard_enrollment_evidence(db: Session, enrollment_id: str) -> None:
     db.execute(delete(EnrollmentSampleImage).where(EnrollmentSampleImage.enrollment_id == enrollment_id))
 
 
-def _revoke_offline_packages(db: Session, subject_id: str, now: datetime) -> int:
+def _revoke_offline_packages(
+    db: Session,
+    subject_id: str,
+    now: datetime,
+    *,
+    reason: str,
+) -> int:
     packages = list(
         db.scalars(
             select(OfflineBiometricPackage).where(
@@ -110,6 +116,7 @@ def _revoke_offline_packages(db: Session, subject_id: str, now: datetime) -> int
     )
     for package in packages:
         package.revoked_at = now
+        package.revoked_reason = reason[:255]
     return len(packages)
 
 
@@ -465,7 +472,12 @@ def activate_enrollment(
     if previous_templates or profile.template_version == 0:
         profile.template_version += 1
     template.template_version = profile.template_version
-    revoked_package_count = _revoke_offline_packages(db, enrollment.subject_id, now)
+    revoked_package_count = _revoke_offline_packages(
+        db,
+        enrollment.subject_id,
+        now,
+        reason="template_replaced",
+    )
 
     template.status = "active"
     template.activated_at = now
@@ -658,7 +670,12 @@ def revoke_profile(db: Session, *, subject_id: str, actor: str, reason: str | No
     profile.active_template_id = None
     profile.status = "revoked"
     profile.template_version += 1
-    revoked_package_count = _revoke_offline_packages(db, subject_id, now)
+    revoked_package_count = _revoke_offline_packages(
+        db,
+        subject_id,
+        now,
+        reason="registration_disabled",
+    )
     _audit(
         db,
         actor=actor,
@@ -725,7 +742,12 @@ def delete_templates_for_reenrollment(
     profile.active_template_id = None
     profile.status = "needs_recapture"
     profile.template_version += 1
-    revoked_package_count = _revoke_offline_packages(db, subject_id, now)
+    revoked_package_count = _revoke_offline_packages(
+        db,
+        subject_id,
+        now,
+        reason="face_reenrollment",
+    )
     _audit(
         db,
         actor=actor,

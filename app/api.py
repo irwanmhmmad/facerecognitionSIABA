@@ -19,7 +19,12 @@ from app.models import (
     EnrollmentSampleImage,
     EnrollmentSession,
 )
-from app.offline_services import issue_offline_package, verify_offline_attendance
+from app.offline_services import (
+    issue_offline_package,
+    replace_offline_device,
+    revoke_offline_device,
+    verify_offline_attendance,
+)
 from app.reports import csv_stream, enrollment_report_rows, verification_report_rows
 from app.schemas import (
     CaptureMetadata,
@@ -37,6 +42,8 @@ from app.schemas import (
     MobileEnrollmentCreate,
     MobileProfileResponse,
     MobileVerificationCreate,
+    OfflineDeviceReplaceRequest,
+    OfflineDeviceResponse,
     OfflinePackageResponse,
     OfflineVerificationResponse,
     ProfileResponse,
@@ -657,6 +664,55 @@ def profile_revoke(
 ) -> ProfileResponse:
     profile = revoke_profile(db, subject_id=subject_id, actor=payload.actor, reason=payload.reason)
     return profile_response(profile)
+
+
+@internal_router.post(
+    "/profiles/{subject_id}/offline-device/replace",
+    response_model=OfflineDeviceResponse,
+    tags=["profiles", "offline-biometric"],
+)
+def profile_offline_device_replace(
+    subject_id: str,
+    payload: OfflineDeviceReplaceRequest,
+    db: Session = Depends(get_db),
+) -> OfflineDeviceResponse:
+    binding, revoked_count = replace_offline_device(
+        db,
+        subject_id=subject_id,
+        device_id=payload.device_id,
+        actor=payload.actor,
+        reason=payload.reason,
+    )
+    return OfflineDeviceResponse(
+        subject_id=binding.subject_id,
+        device_id=binding.device_id,
+        status=binding.status,
+        revoked_package_count=revoked_count,
+    )
+
+
+@internal_router.post(
+    "/profiles/{subject_id}/offline-device/revoke",
+    response_model=OfflineDeviceResponse,
+    tags=["profiles", "offline-biometric"],
+)
+def profile_offline_device_revoke(
+    subject_id: str,
+    payload: ReviewRequest,
+    db: Session = Depends(get_db),
+) -> OfflineDeviceResponse:
+    binding, revoked_count = revoke_offline_device(
+        db,
+        subject_id=subject_id,
+        actor=payload.actor,
+        reason=payload.reason,
+    )
+    return OfflineDeviceResponse(
+        subject_id=binding.subject_id,
+        device_id=binding.device_id,
+        status=binding.status,
+        revoked_package_count=revoked_count,
+    )
 
 
 @internal_router.delete(

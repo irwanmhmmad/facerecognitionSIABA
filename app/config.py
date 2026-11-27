@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     mobile_auth_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
     offline_signing_private_key_b64: str = ""
     offline_signing_key_id: str = Field(default="face-offline-2026-01", min_length=3, max_length=64)
-    offline_package_ttl_seconds: int = Field(default=604_800, ge=300, le=604_800)
+    offline_template_ttl_days: int = Field(default=15, ge=1)
     offline_device_public_key_max_header_bytes: int = Field(default=4096, ge=512, le=16384)
     offline_package_rate_limit_per_minute: int = Field(default=10, ge=1, le=600)
     offline_verification_rate_limit_per_minute: int = Field(default=60, ge=1, le=6000)
@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     @property
     def allowed_origins(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def effective_offline_template_ttl_days(self) -> int:
+        """Honor shorter configuration while enforcing the absolute 15-day maximum."""
+
+        return min(self.offline_template_ttl_days, 15)
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Settings:
